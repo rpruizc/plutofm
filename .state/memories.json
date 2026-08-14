@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "memories": [
+    {
+      "label": "EXA",
+      "frequency_mhz": 97.3
+    },
+    {
+      "label": "G\u00c9NESIS",
+      "frequency_mhz": 98.1
+    },
+    {
+      "label": "D99",
+      "frequency_mhz": 98.9
+    },
+    {
+      "label": "CLASSIC",
+      "frequency_mhz": 106.9
+    },
+    {
+      "label": "OPUS",
+      "frequency_mhz": 102.1
+    },
+    {
+      "label": "DIGITAL",
+      "frequency_mhz": 102.9
+    }
+  ]
+}

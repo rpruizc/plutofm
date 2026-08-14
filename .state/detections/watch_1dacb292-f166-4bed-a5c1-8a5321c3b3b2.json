@@ -1,0 +1,38 @@
+{
+  "sessionId": "1dacb292-f166-4bed-a5c1-8a5321c3b3b2",
+  "state": "completed",
+  "completionReason": "user-stop",
+  "error": null,
+  "startedAt": "2026-08-11T21:02:09.545402-06:00",
+  "firstAudioAt": "2026-08-11T21:02:11.013757-06:00",
+  "stopRequestedAt": "2026-08-12T07:34:27.889844-06:00",
+  "stoppedAt": "2026-08-12T07:34:27.946380-06:00",
+  "stationFrequencyHz": 106100000,
+  "stationLabel": "FM",
+  "receiverUri": "usb:1.1.5",
+  "receiverSerial": "10447318ac0f001900002d00c12a170c43",
+  "receiverFirmware": "v0.39",
+  "referencePath": "/Users/rudy/Dev/pluto/plutofm/4aT.mp3",
+  "referenceSha256": "702aca7bf1085181d8ce4622050593fe642694f0f82182d1b3e38e2362365e2b",
+  "algorithm": "rp-logspec-correlation-v1",
+  "threshold": 0.65,
+  "preliminaryCandidateCount": 0,
+  "tapDroppedSamples": 0,
+  "captureHealth": "no-tap-gap-observed",
+  "continuousRawCapturePreserved": false,
+  "absenceInferencePermitted": false,
+  "software": {
+    "plutoFmSha256": "d36fe3e9f6e29b30da7ae40edec87387e1b87ab19617fd4aa379f7f778f38193",
+    "matcherSha256": "b85df344d31c100cb33412c3e08da8a5fa2a941494fbca7ddbcf3eb1726f0739"
+  },
+  "timeBasis": {
+    "source": "host wall clock sampled at GNU Radio audio callback",
+    "uncertaintyMs": null,
+    "synchronizationOffsetMs": null
+  },
+  "limitations": [
+    "No receiver-synchronized clock offset or uncertainty was measured.",
+    "RF, device, and upstream SDR drop continuity are not independently instrumented.",
+    "Only bounded candidate evidence is retained; this session cannot prove non-airing."
+  ]
+}
