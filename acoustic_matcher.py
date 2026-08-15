@@ -1,4 +1,4 @@
-#!/Users/rudy/radioconda/bin/python
+#!/usr/bin/env python3
 """Bounded known-creative acoustic matching for PlutoFM bench tests."""
 
 from __future__ import annotations
@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import wave
@@ -71,6 +72,11 @@ def decode_audio(path: Path, *, ffmpeg_path: str = "ffmpeg") -> np.ndarray:
                 "-nostdin",
                 "-v",
                 "error",
+                # A reference file is untrusted input.  Keep ffmpeg away from
+                # playlist and concat indirection that would otherwise let it
+                # open network URLs or unrelated local files.
+                "-protocol_whitelist",
+                "file",
                 "-i",
                 str(path),
                 "-map",
@@ -209,15 +215,16 @@ def find_matches(
 
 
 def write_pcm16_wav(path: Path, audio: np.ndarray, *, sample_rate: int = MATCH_RATE) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     bounded = np.clip(audio, -1.0, 1.0)
     pcm = np.round(bounded * 32767.0).astype("<i2")
-    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
     with wave.open(str(temporary), "wb") as destination:
         destination.setnchannels(1)
         destination.setsampwidth(2)
         destination.setframerate(sample_rate)
         destination.writeframes(pcm.tobytes())
+    os.chmod(temporary, 0o600)
     temporary.replace(path)
 
 

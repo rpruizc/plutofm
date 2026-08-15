@@ -1,0 +1,11 @@
+# Runtime state: recordings, candidate evidence, receiver identity, caches.
+.state/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Session output
+*.wav
+*.aup3
+!PlutoFM_106.1MHz_20260811T194323_152811-0600.wav

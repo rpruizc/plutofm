@@ -1,4 +1,4 @@
-#!/Users/rudy/radioconda/bin/python
+#!/usr/bin/env python3
 """RadioProof's supervised, headless ADALM-Pluto receiver child."""
 
 from __future__ import annotations

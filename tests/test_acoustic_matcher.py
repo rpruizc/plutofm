@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import stat
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -10,7 +13,14 @@ import numpy as np
 PLUTOFM_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUTOFM_ROOT))
 
-from acoustic_matcher import DEFAULT_THRESHOLD, MATCH_RATE, find_matches  # noqa: E402
+from acoustic_matcher import (  # noqa: E402
+    DEFAULT_THRESHOLD,
+    MATCH_RATE,
+    MatcherError,
+    decode_audio,
+    find_matches,
+    write_pcm16_wav,
+)
 
 
 def program_audio(seconds: float, seed: int) -> np.ndarray:
@@ -75,6 +85,38 @@ class AcousticMatcherTests(unittest.TestCase):
             find_matches(self.reference[::-1].copy(), self.reference, threshold=DEFAULT_THRESHOLD),
             [],
         )
+
+
+class MatcherIoSecurityTests(unittest.TestCase):
+    def test_decode_audio_restricts_ffmpeg_to_local_files(self) -> None:
+        reference = PLUTOFM_ROOT / "4aT.mp3"
+        if not reference.is_file():
+            self.skipTest("bundled reference audio is unavailable")
+        with patch("acoustic_matcher.subprocess.run") as run:
+            run.return_value.stdout = np.zeros(MATCH_RATE, dtype="<f4").tobytes()
+            decode_audio(reference)
+        arguments = run.call_args.args[0]
+        self.assertIn("-protocol_whitelist", arguments)
+        self.assertEqual(arguments[arguments.index("-protocol_whitelist") + 1], "file")
+        self.assertLess(
+            arguments.index("-protocol_whitelist"),
+            arguments.index("-i"),
+            "the whitelist must apply to the input file",
+        )
+
+    def test_decode_audio_rejects_unsupported_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            playlist = Path(directory) / "reference.m3u8"
+            playlist.write_text("http://example.invalid/stream.mp3\n", encoding="utf-8")
+            with self.assertRaises(MatcherError):
+                decode_audio(playlist)
+
+    def test_written_wav_is_private_to_the_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "evidence" / "candidate.wav"
+            write_pcm16_wav(destination, np.zeros(MATCH_RATE, dtype=np.float32))
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(destination.parent.stat().st_mode), 0o700)
 
 
 if __name__ == "__main__":
