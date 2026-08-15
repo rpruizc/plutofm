@@ -8,6 +8,7 @@ import json
 import math
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -54,6 +55,7 @@ WATCH_CHUNK_SECONDS = 5.0
 WATCH_QUEUE_CHUNKS = 128
 WATCH_EVIDENCE_PADDING_SECONDS = 2.0
 WATCH_AUDIO_TIMEOUT_SECONDS = 3.0
+MEMORY_LABEL_PATTERN = re.compile(r"[^0-9A-Za-z\u00c0-\u00ff .,'&+_-]")
 
 COLORS = {
     "void": "#05070a",
@@ -175,6 +177,32 @@ def _fresh_default_memories() -> list[dict[str, object] | None]:
     return [dict(memory) for memory in DEFAULT_MEMORIES]
 
 
+def sanitize_memory_label(raw_label: object) -> str:
+    """Reduce a stored label to plain text no Qt widget can interpret as markup."""
+    return MEMORY_LABEL_PATTERN.sub("", str(raw_label)).strip()[:12] or "FM"
+
+
+def atomic_write_private_json(path: Path, payload: dict[str, object]) -> None:
+    """Write local provenance JSON so only the current user can read it."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
+            json.dump(payload, destination, indent=2)
+            destination.write("\n")
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def load_memory_file(path: Path) -> list[dict[str, object] | None]:
     """Load six validated station memories, falling back to local presets."""
     if not path.exists():
@@ -191,7 +219,7 @@ def load_memory_file(path: Path) -> list[dict[str, object] | None]:
             continue
         try:
             frequency_mhz = round(float(raw_memory["frequency_mhz"]), 1)
-            label = str(raw_memory.get("label", "FM")).strip()[:12] or "FM"
+            label = sanitize_memory_label(raw_memory.get("label", "FM"))
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         if FM_MIN_MHZ <= frequency_mhz <= FM_MAX_MHZ:
@@ -201,13 +229,7 @@ def load_memory_file(path: Path) -> list[dict[str, object] | None]:
 
 def save_memory_file(path: Path, memories: list[dict[str, object] | None]) -> None:
     """Persist station memories atomically beside the launcher state."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_suffix(".tmp")
-    temporary_path.write_text(
-        json.dumps({"version": 1, "memories": memories}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary_path.replace(path)
+    atomic_write_private_json(path, {"version": 1, "memories": memories})
 
 
 def station_label(frequency_mhz: float) -> str:
@@ -217,17 +239,37 @@ def station_label(frequency_mhz: float) -> str:
     return "FM"
 
 
+def validate_uri(uri: str | None) -> str | None:
+    """Reject IIO context URIs that libiio discovery could not have produced."""
+    if uri is None:
+        return None
+    if not uri or len(uri) > 1_024 or "\x00" in uri or uri.startswith("-"):
+        raise ValueError("The IIO context URI is invalid.")
+    return uri
+
+
+def iio_info_executable() -> str:
+    """Prefer the interpreter's own iio_info over whatever PATH resolves to."""
+    bundled = Path(sys.executable).resolve().with_name("iio_info")
+    return str(bundled) if bundled.is_file() else "iio_info"
+
+
 def receiver_metadata(uri: str) -> tuple[str, str]:
     """Read receiver identity without inventing values when IIO metadata is unavailable."""
     try:
         completed = subprocess.run(
-            ["iio_info", "-u", uri],
+            [iio_info_executable(), "-u", uri],
             check=True,
             capture_output=True,
             text=True,
             timeout=10,
         )
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except (
+        FileNotFoundError,
+        OSError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+    ):
         return "unavailable", "unavailable"
     serial = "unavailable"
     firmware = "unavailable"
@@ -513,6 +555,7 @@ class LiveMatcherWorker(Qt.QObject):
         evidence_path = (self.detections_dir / f"{stem}.wav").resolve()
         sidecar_path = evidence_path.with_suffix(".json")
         write_pcm16_wav(evidence_path, evidence, sample_rate=AUDIO_RATE)
+        os.chmod(evidence_path, 0o600)
         payload: dict[str, object] = {
             "state": "preliminary",
             "watchSessionId": self.session_id_text,
@@ -554,10 +597,7 @@ class LiveMatcherWorker(Qt.QObject):
             },
             "sidecarPath": str(sidecar_path),
         }
-        self.detections_dir.mkdir(parents=True, exist_ok=True)
-        temporary = sidecar_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(sidecar_path)
+        atomic_write_private_json(sidecar_path, payload)
         return payload
 
 
@@ -1530,10 +1570,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             ],
         }
         try:
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = manifest_path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(manifest_path)
+            atomic_write_private_json(manifest_path, payload)
         except OSError as error:
             message = f"The listening session log could not be saved: {error}"
             self.watch_status.setStyleSheet(f"color: {COLORS['pink']};")
@@ -1583,7 +1620,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
 
         destination = self._new_recording_path().resolve()
         try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             sink = blocks.wavfile_sink(
                 str(destination),
                 1,
@@ -1662,6 +1699,11 @@ class PlutoFM(gr.top_block, Qt.QWidget):
                 f"The WAV file did not finalize correctly and should not be used.\n\n{destination}",
             )
             return None
+
+        try:
+            os.chmod(destination, 0o600)
+        except OSError:
+            pass
 
         self.recording_sink = None
         self.recording_path = None
@@ -1742,7 +1784,11 @@ def main() -> int:
     app.setStyle("Fusion")
 
     try:
-        uri = args.uri or iio.get_pluto_uri()
+        uri = validate_uri(args.uri) or iio.get_pluto_uri()
+    except ValueError as error:
+        print(f"PlutoFM: {error}", file=sys.stderr)
+        Qt.QMessageBox.critical(None, "PlutoFM — invalid URI", str(error))
+        return 2
     except RuntimeError as error:
         message = (
             "No ADALM-Pluto was found. Reconnect its USB cable, wait for the "

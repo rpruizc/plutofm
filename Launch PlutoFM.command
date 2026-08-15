@@ -1,11 +1,15 @@
 #!/bin/zsh
 set -eu
 
+# Recordings, candidate evidence, and receiver identity stay private to this user.
+umask 077
+
 SCRIPT_DIR="${0:A:h}"
-RADIOCONDA_ROOT="${PLUTOFM_ENV:-/Users/rudy/radioconda}"
+RADIOCONDA_ROOT="${PLUTOFM_ENV:-$HOME/radioconda}"
 STATE_DIR="$SCRIPT_DIR/.state"
 
 mkdir -p "$STATE_DIR/cache" "$STATE_DIR/config" "$STATE_DIR/matplotlib"
+chmod 700 "$STATE_DIR"
 export XDG_CACHE_HOME="$STATE_DIR/cache"
 export XDG_CONFIG_HOME="$STATE_DIR/config"
 export MPLCONFIGDIR="$STATE_DIR/matplotlib"
