@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
-from gnuradio import analog, filter as gr_filter, gr, iio
+from gnuradio import analog, gr, iio
+from gnuradio import filter as gr_filter
 from gnuradio.fft import window
 from scipy import signal as scipy_signal
 
 from acoustic_matcher import MATCH_RATE, MatchResult, find_matches
-
 
 RF_RATE = 1_200_000
 RF_DECIMATION = 5
@@ -59,7 +59,7 @@ SESSION_LIMITATIONS = [
 
 
 def mhz_to_hz(frequency_mhz: float) -> int:
-    return int(round(frequency_mhz * 1_000_000))
+    return round(frequency_mhz * 1_000_000)
 
 
 def hz_to_mhz(frequency_hz: int) -> float:
