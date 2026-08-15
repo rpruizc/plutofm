@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import wave
 from datetime import datetime
@@ -182,7 +183,11 @@ def load_memory_file(path: Path) -> list[dict[str, object] | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         raw_memories = payload.get("memories", [])
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        print(
+            f"PlutoFM: station memories at {path} were unreadable, using presets: {error}",
+            file=sys.stderr,
+        )
         return _fresh_default_memories()
 
     memories: list[dict[str, object] | None] = [None] * MEMORY_SLOT_COUNT
@@ -192,10 +197,20 @@ def load_memory_file(path: Path) -> list[dict[str, object] | None]:
         try:
             frequency_mhz = round(float(raw_memory["frequency_mhz"]), 1)
             label = str(raw_memory.get("label", "FM")).strip()[:12] or "FM"
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            print(
+                f"PlutoFM: memory slot M{index + 1} in {path} was discarded: {error}",
+                file=sys.stderr,
+            )
             continue
         if FM_MIN_MHZ <= frequency_mhz <= FM_MAX_MHZ:
             memories[index] = {"label": label, "frequency_mhz": frequency_mhz}
+        else:
+            print(
+                f"PlutoFM: memory slot M{index + 1} in {path} was discarded: "
+                f"{frequency_mhz:.1f} MHz is outside the FM band.",
+                file=sys.stderr,
+            )
     return memories
 
 
@@ -203,11 +218,21 @@ def save_memory_file(path: Path, memories: list[dict[str, object] | None]) -> No
     """Persist station memories atomically beside the launcher state."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_suffix(".tmp")
-    temporary_path.write_text(
-        json.dumps({"version": 1, "memories": memories}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary_path.replace(path)
+    try:
+        temporary_path.write_text(
+            json.dumps({"version": 1, "memories": memories}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary_path.replace(path)
+    except BaseException:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            print(
+                f"PlutoFM: incomplete {temporary_path} could not be removed: {cleanup_error}",
+                file=sys.stderr,
+            )
+        raise
 
 
 def station_label(frequency_mhz: float) -> str:
@@ -227,7 +252,11 @@ def receiver_metadata(uri: str) -> tuple[str, str]:
             text=True,
             timeout=10,
         )
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        print(
+            f"PlutoFM: receiver identity is unavailable; iio_info failed: {error}",
+            file=sys.stderr,
+        )
         return "unavailable", "unavailable"
     serial = "unavailable"
     firmware = "unavailable"
@@ -437,6 +466,14 @@ class LiveMatcherWorker(Qt.QObject):
                 )
         except (MatcherError, OSError, RuntimeError, ValueError) as error:
             self.failed.emit(self.session_id, str(error))
+        except BaseException as error:
+            # An unreported worker exception would surface as a normal stop with
+            # zero candidates, which must never be read as an absence result.
+            traceback.print_exc()
+            self.failed.emit(
+                self.session_id,
+                f"Listening stopped on an unexpected {type(error).__name__}: {error}",
+            )
         finally:
             self.finished.emit(self.session_id)
 
@@ -554,10 +591,22 @@ class LiveMatcherWorker(Qt.QObject):
             },
             "sidecarPath": str(sidecar_path),
         }
-        self.detections_dir.mkdir(parents=True, exist_ok=True)
         temporary = sidecar_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(sidecar_path)
+        try:
+            self.detections_dir.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(sidecar_path)
+        except BaseException:
+            # Evidence without its provenance sidecar is not usable evidence.
+            for orphan in (temporary, evidence_path):
+                try:
+                    orphan.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    print(
+                        f"PlutoFM: orphaned {orphan} could not be removed: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+            raise
         return payload
 
 
@@ -1529,12 +1578,19 @@ class PlutoFM(gr.top_block, Qt.QWidget):
                 "Only bounded candidate evidence is retained; this session cannot prove non-airing.",
             ],
         }
+        temporary = manifest_path.with_suffix(".json.tmp")
         try:
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = manifest_path.with_suffix(".json.tmp")
             temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             temporary.replace(manifest_path)
         except OSError as error:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                print(
+                    f"PlutoFM: incomplete {temporary} could not be removed: {cleanup_error}",
+                    file=sys.stderr,
+                )
             message = f"The listening session log could not be saved: {error}"
             self.watch_status.setStyleSheet(f"color: {COLORS['pink']};")
             self.watch_status.setText(f"SESSION LOG FAILED — {error}")
@@ -1582,6 +1638,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             return
 
         destination = self._new_recording_path().resolve()
+        sink: blocks.wavfile_sink | None = None
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
             sink = blocks.wavfile_sink(
@@ -1598,15 +1655,22 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             finally:
                 self.unlock()
         except (OSError, RuntimeError) as error:
+            details = [str(error)]
+            if sink is not None:
+                try:
+                    sink.stop()
+                except RuntimeError as stop_error:
+                    details.append(f"The partial sink could not be stopped: {stop_error}")
             try:
-                sink.stop()
-            except (NameError, RuntimeError):
-                pass
-            destination.unlink(missing_ok=True)
+                destination.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                details.append(f"{destination} could not be removed: {cleanup_error}")
+            message = "\n\n".join(details)
+            print(f"PlutoFM: recording could not be started: {message}", file=sys.stderr)
             Qt.QMessageBox.critical(
                 self,
                 "PlutoFM — recording failed",
-                f"The recording could not be started.\n\n{error}",
+                f"The recording could not be started.\n\n{message}",
             )
             return
 
@@ -1630,7 +1694,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             finally:
                 self.unlock()
             sink.stop()
-        except RuntimeError as error:
+        except (OSError, RuntimeError) as error:
             self.recording_sink = None
             self.recording_path = None
             self._set_recording_ui(False)
@@ -1641,25 +1705,35 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             )
             return None
 
+        invalid_reason: str | None = None
         try:
             with wave.open(str(destination), "rb") as wav_file:
-                valid_wav = (
-                    wav_file.getnchannels() == 1
-                    and wav_file.getframerate() == AUDIO_RATE
-                    and wav_file.getsampwidth() == 2
-                    and wav_file.getnframes() > 0
+                channels = wav_file.getnchannels()
+                frame_rate = wav_file.getframerate()
+                sample_width = wav_file.getsampwidth()
+                frames = wav_file.getnframes()
+            if (channels, frame_rate, sample_width) != (1, AUDIO_RATE, 2) or frames <= 0:
+                invalid_reason = (
+                    f"Expected mono 16-bit {AUDIO_RATE} Hz audio with at least one frame, "
+                    f"found {channels} channel(s), {sample_width * 8}-bit, "
+                    f"{frame_rate} Hz, {frames} frame(s)."
                 )
-        except (OSError, EOFError, wave.Error):
-            valid_wav = False
+        except (OSError, EOFError, wave.Error) as error:
+            invalid_reason = f"The WAV header could not be read: {error}"
 
-        if not valid_wav:
+        if invalid_reason is not None:
             self.recording_sink = None
             self.recording_path = None
             self._set_recording_ui(False)
+            print(
+                f"PlutoFM: recording {destination} is unusable: {invalid_reason}",
+                file=sys.stderr,
+            )
             Qt.QMessageBox.critical(
                 self,
                 "PlutoFM — recording invalid",
-                f"The WAV file did not finalize correctly and should not be used.\n\n{destination}",
+                "The WAV file did not finalize correctly and should not be used.\n\n"
+                f"{invalid_reason}\n\n{destination}",
             )
             return None
 
@@ -1748,7 +1822,7 @@ def main() -> int:
             "No ADALM-Pluto was found. Reconnect its USB cable, wait for the "
             "PlutoSDR volume or Ethernet interface to appear, then launch PlutoFM again."
         )
-        print(f"PlutoFM: {message}", file=sys.stderr)
+        print(f"PlutoFM: {message}\nPlutoFM: discovery reported: {error}", file=sys.stderr)
         Qt.QMessageBox.critical(None, "PlutoFM — device not found", message)
         return 2
 

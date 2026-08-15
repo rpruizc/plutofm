@@ -89,12 +89,25 @@ def decode_audio(path: Path, *, ffmpeg_path: str = "ffmpeg") -> np.ndarray:
         )
     except FileNotFoundError as error:
         raise MatcherError(f"ffmpeg was not found at {ffmpeg_path}.") from error
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-        raise MatcherError(f"Audio could not be decoded: {path}") from error
+    except subprocess.CalledProcessError as error:
+        raise MatcherError(
+            f"Audio could not be decoded: {path}\n{_ffmpeg_diagnostic(error.stderr)}"
+        ) from error
+    except subprocess.TimeoutExpired as error:
+        raise MatcherError(f"Audio decoding timed out after {error.timeout:g}s: {path}") from error
     audio = np.frombuffer(completed.stdout, dtype="<f4").copy()
     if not np.all(np.isfinite(audio)) or audio.size == 0:
         raise MatcherError("Decoded audio is empty or invalid.")
     return audio
+
+
+def _ffmpeg_diagnostic(stderr: bytes | str | None) -> str:
+    """Keep ffmpeg's own reason visible instead of discarding it."""
+
+    if not stderr:
+        return "ffmpeg reported no diagnostic output."
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else stderr
+    return text.strip()[:500] or "ffmpeg reported no diagnostic output."
 
 
 def validate_reference(audio: np.ndarray) -> float:
@@ -213,12 +226,23 @@ def write_pcm16_wav(path: Path, audio: np.ndarray, *, sample_rate: int = MATCH_R
     bounded = np.clip(audio, -1.0, 1.0)
     pcm = np.round(bounded * 32767.0).astype("<i2")
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with wave.open(str(temporary), "wb") as destination:
-        destination.setnchannels(1)
-        destination.setsampwidth(2)
-        destination.setframerate(sample_rate)
-        destination.writeframes(pcm.tobytes())
-    temporary.replace(path)
+    try:
+        with wave.open(str(temporary), "wb") as destination:
+            destination.setnchannels(1)
+            destination.setsampwidth(2)
+            destination.setframerate(sample_rate)
+            destination.writeframes(pcm.tobytes())
+        temporary.replace(path)
+    except BaseException:
+        # A half-written temporary file must never be mistaken for evidence.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            print(
+                f"matcher: incomplete {temporary} could not be removed: {cleanup_error}",
+                file=sys.stderr,
+            )
+        raise
 
 
 def main() -> int:
@@ -233,24 +257,27 @@ def main() -> int:
         reference_duration = validate_reference(reference)
         capture = decode_audio(args.capture)
         matches = find_matches(capture, reference, threshold=args.threshold)
+        payload = {
+            "algorithm": ALGORITHM_VERSION,
+            "threshold": args.threshold,
+            "reference": {
+                "path": str(args.reference.expanduser().resolve()),
+                "sha256": sha256_file(args.reference.expanduser().resolve()),
+                "durationSeconds": round(reference_duration, 6),
+            },
+            "capture": {
+                "path": str(args.capture.expanduser().resolve()),
+                "sha256": sha256_file(args.capture.expanduser().resolve()),
+                "durationSeconds": round(capture.size / MATCH_RATE, 6),
+            },
+            "matches": [match.to_dict() for match in matches],
+        }
     except MatcherError as error:
         print(f"matcher: {error}", file=sys.stderr)
         return 2
-    payload = {
-        "algorithm": ALGORITHM_VERSION,
-        "threshold": args.threshold,
-        "reference": {
-            "path": str(args.reference.expanduser().resolve()),
-            "sha256": sha256_file(args.reference.expanduser().resolve()),
-            "durationSeconds": round(reference_duration, 6),
-        },
-        "capture": {
-            "path": str(args.capture.expanduser().resolve()),
-            "sha256": sha256_file(args.capture.expanduser().resolve()),
-            "durationSeconds": round(capture.size / MATCH_RATE, 6),
-        },
-        "matches": [match.to_dict() for match in matches],
-    }
+    except OSError as error:
+        print(f"matcher: audio file could not be read: {error}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(payload, indent=2))
     elif matches:
