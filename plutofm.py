@@ -20,40 +20,51 @@ from pathlib import Path
 
 import numpy as np
 from PyQt5 import Qt, sip
-from gnuradio import analog, audio, blocks, filter, gr, iio, qtgui
+from gnuradio import audio, blocks, filter, gr, qtgui
 from gnuradio.fft import window
-from scipy import signal as scipy_signal
 
 from acoustic_matcher import (
     ALGORITHM_VERSION,
     DEFAULT_THRESHOLD,
-    MATCH_RATE,
     MatcherError,
     decode_audio,
-    find_matches,
     sha256_file,
     validate_reference,
     write_pcm16_wav,
 )
+from radio_common import (
+    AUDIO_RATE,
+    CLOCK_SOURCE,
+    DEFAULT_GAIN,
+    DEFAULT_GAIN_MODE,
+    DEFAULT_STATION_HZ,
+    FM_MAX_MHZ,
+    FM_MIN_MHZ,
+    FM_STEP_MHZ,
+    RF_RATE,
+    SESSION_LIMITATIONS,
+    TIME_BASIS,
+    WATCH_AUDIO_TIMEOUT_SECONDS,
+    WATCH_QUEUE_CHUNKS,
+    BoundedAudioTap,
+    SlidingMatchWindow,
+    atomic_write_json,
+    build_channel_filter,
+    build_pluto_source,
+    build_wfm_demodulator,
+    capture_health,
+    hz_to_mhz,
+    iio_info_executable,
+    mhz_to_hz,
+    parse_iio_identity,
+    resolve_pluto_uri,
+)
 
 
-RF_RATE = 1_200_000
-RF_DECIMATION = 5
-QUAD_RATE = RF_RATE // RF_DECIMATION
-AUDIO_DECIMATION = 5
-AUDIO_RATE = QUAD_RATE // AUDIO_DECIMATION
-DEFAULT_STATION = 106_900_000
-DEFAULT_GAIN = 40
-FM_MIN_MHZ = 87.5
-FM_MAX_MHZ = 107.9
-FM_STEP_MHZ = 0.2
+DEFAULT_STATION = DEFAULT_STATION_HZ
 MEMORY_SLOT_COUNT = 6
 DEFAULT_SCAN_THRESHOLD_DBFS = -38.0
 SCAN_SETTLE_MS = 420
-WATCH_CHUNK_SECONDS = 5.0
-WATCH_QUEUE_CHUNKS = 128
-WATCH_EVIDENCE_PADDING_SECONDS = 2.0
-WATCH_AUDIO_TIMEOUT_SECONDS = 3.0
 
 COLORS = {
     "void": "#05070a",
@@ -201,13 +212,7 @@ def load_memory_file(path: Path) -> list[dict[str, object] | None]:
 
 def save_memory_file(path: Path, memories: list[dict[str, object] | None]) -> None:
     """Persist station memories atomically beside the launcher state."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_suffix(".tmp")
-    temporary_path.write_text(
-        json.dumps({"version": 1, "memories": memories}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    temporary_path.replace(path)
+    atomic_write_json(path, {"version": 1, "memories": memories}, indent=2)
 
 
 def station_label(frequency_mhz: float) -> str:
@@ -221,7 +226,7 @@ def receiver_metadata(uri: str) -> tuple[str, str]:
     """Read receiver identity without inventing values when IIO metadata is unavailable."""
     try:
         completed = subprocess.run(
-            ["iio_info", "-u", uri],
+            [iio_info_executable(), "-u", uri],
             check=True,
             capture_output=True,
             text=True,
@@ -229,76 +234,22 @@ def receiver_metadata(uri: str) -> tuple[str, str]:
         )
     except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return "unavailable", "unavailable"
-    serial = "unavailable"
-    firmware = "unavailable"
-    for line in completed.stdout.splitlines():
-        key, separator, value = line.strip().partition(":")
-        if not separator:
-            continue
-        if key == "hw_serial":
-            serial = value.strip() or "unavailable"
-        elif key == "fw_version":
-            firmware = value.strip() or "unavailable"
-    return serial, firmware
+    serial, firmware = parse_iio_identity(completed.stdout)
+    return serial or "unavailable", firmware or "unavailable"
 
 
 LiveAudioItem = tuple[int, float, np.ndarray] | None
 
 
-class LiveAudioTap(gr.sync_block):
-    """Non-blocking bounded sink for live demodulated audio."""
+class LiveAudioTap(BoundedAudioTap):
+    """The desktop app's bounded sink for live demodulated audio."""
 
     def __init__(self, output_queue: queue.Queue[LiveAudioItem]) -> None:
-        gr.sync_block.__init__(
-            self,
-            name="PlutoFM live matcher tap",
-            in_sig=[np.float32],
-            out_sig=[],
-        )
-        self.output_queue = output_queue
-        self.active = False
-        self.dropped_samples = 0
-        self._lock = threading.Lock()
-
-    def set_active(self, active: bool) -> None:
-        with self._lock:
-            self.active = active
+        super().__init__(output_queue, name="PlutoFM live matcher tap")
 
     def deactivate_and_signal_end(self) -> bool:
         """Stop production and place the end marker after every in-flight chunk."""
-        with self._lock:
-            self.active = False
-            try:
-                self.output_queue.put_nowait(None)
-            except queue.Full:
-                return False
-        return True
-
-    def reset(self) -> None:
-        with self._lock:
-            self.dropped_samples = 0
-        while True:
-            try:
-                self.output_queue.get_nowait()
-            except queue.Empty:
-                break
-
-    def work(self, input_items: list[np.ndarray], output_items: list[np.ndarray]) -> int:
-        samples = input_items[0]
-        with self._lock:
-            if not self.active:
-                return len(samples)
-            try:
-                self.output_queue.put_nowait(
-                    (
-                        int(self.nitems_read(0)),
-                        time.time() - len(samples) / AUDIO_RATE,
-                        samples.copy(),
-                    )
-                )
-            except queue.Full:
-                self.dropped_samples += len(samples)
-        return len(samples)
+        return self.deactivate_and_enqueue(None)
 
 
 class LiveMatcherWorker(Qt.QObject):
@@ -358,18 +309,11 @@ class LiveMatcherWorker(Qt.QObject):
                 raise MatcherError("Reference file changed while it was being prepared.")
             self.prepared.emit(self.session_id, reference_hash, reference_duration)
 
-            live_window = np.empty(0, dtype=np.float32)
-            window_start_sample = 0
-            window_start_epoch = 0.0
-            expected_input_sample: int | None = None
+            live_window = SlidingMatchWindow(
+                reference_duration_seconds=reference_duration
+            )
             gap_samples = 0
             last_detection_sample = -10**18
-            new_since_scan = 0
-            minimum_scan_samples = round(WATCH_CHUNK_SECONDS * AUDIO_RATE)
-            maximum_window_samples = round(
-                (reference_duration + 2 * WATCH_EVIDENCE_PADDING_SECONDS + WATCH_CHUNK_SECONDS)
-                * AUDIO_RATE
-            )
             last_audio_monotonic = time.monotonic()
             announced_ready = False
 
@@ -393,45 +337,24 @@ class LiveMatcherWorker(Qt.QObject):
                 if not announced_ready:
                     self.listening.emit(self.session_id, first_sample_epoch)
                     announced_ready = True
-                if expected_input_sample is None or first_sample != expected_input_sample:
-                    if expected_input_sample is not None and first_sample > expected_input_sample:
-                        gap_samples += first_sample - expected_input_sample
-                    live_window = np.empty(0, dtype=np.float32)
-                    window_start_sample = first_sample
-                    window_start_epoch = first_sample_epoch
-                    new_since_scan = 0
-                if live_window.size == 0:
-                    window_start_sample = first_sample
-                    window_start_epoch = first_sample_epoch
-                live_window = np.concatenate((live_window, samples))
-                expected_input_sample = first_sample + len(samples)
-                new_since_scan += len(samples)
-                if live_window.size > maximum_window_samples:
-                    trim = live_window.size - maximum_window_samples
-                    live_window = live_window[trim:]
-                    window_start_sample += trim
-                    window_start_epoch += trim / AUDIO_RATE
-                if new_since_scan < minimum_scan_samples:
+                gap_samples += live_window.append(
+                    first_sample, first_sample_epoch, samples
+                ).missing_samples
+                if not live_window.scan_ready:
                     continue
-                new_since_scan = 0
+                live_window.mark_scanned()
                 last_detection_sample, gap_samples = self._scan_window(
                     live_window=live_window,
-                    window_start_sample=window_start_sample,
-                    window_start_epoch=window_start_epoch,
                     reference=reference,
                     reference_hash=reference_hash,
-                    reference_duration=reference_duration,
                     gap_samples=gap_samples,
                     last_detection_sample=last_detection_sample,
                 )
-            if announced_ready and new_since_scan:
+            if announced_ready and live_window.scan_pending:
                 self._scan_window(
                     live_window=live_window,
-                    window_start_sample=window_start_sample,
-                    window_start_epoch=window_start_epoch,
                     reference=reference,
                     reference_hash=reference_hash,
-                    reference_duration=reference_duration,
                     gap_samples=gap_samples,
                     last_detection_sample=last_detection_sample,
                 )
@@ -443,51 +366,28 @@ class LiveMatcherWorker(Qt.QObject):
     def _scan_window(
         self,
         *,
-        live_window: np.ndarray,
-        window_start_sample: int,
-        window_start_epoch: float,
+        live_window: SlidingMatchWindow,
         reference: np.ndarray,
         reference_hash: str,
-        reference_duration: float,
         gap_samples: int,
         last_detection_sample: int,
     ) -> tuple[int, int]:
-        downsampled = scipy_signal.resample_poly(
-            live_window, MATCH_RATE, AUDIO_RATE
-        ).astype(np.float32)
-        matches = find_matches(
-            downsampled,
-            reference,
-            threshold=self.threshold,
-            max_matches=4,
-        )
+        matches = live_window.find_matches(reference, threshold=self.threshold)
         best_score = max((match.score for match in matches), default=0.0)
         listened_seconds = max(0.0, time.time() - self.started_at.timestamp())
         self.progress.emit(self.session_id, listened_seconds, best_score)
         for match in matches:
-            observed_sample = window_start_sample + round(match.offset_seconds * AUDIO_RATE)
-            dedupe_samples = round(reference_duration * 0.8 * AUDIO_RATE)
-            if observed_sample - last_detection_sample < dedupe_samples:
+            observed_sample = live_window.observed_sample(match.offset_seconds)
+            if observed_sample - last_detection_sample < live_window.dedupe_samples:
                 continue
-            evidence_start = max(
-                window_start_sample,
-                observed_sample - round(WATCH_EVIDENCE_PADDING_SECONDS * AUDIO_RATE),
-            )
-            evidence_end = min(
-                window_start_sample + live_window.size,
-                observed_sample
-                + round((reference_duration + WATCH_EVIDENCE_PADDING_SECONDS) * AUDIO_RATE),
-            )
-            relative_start = evidence_start - window_start_sample
-            relative_end = evidence_end - window_start_sample
-            evidence = live_window[relative_start:relative_end].copy()
+            evidence, evidence_start = live_window.evidence_for(observed_sample)
             payload = self._save_detection(
                 evidence=evidence,
                 reference_hash=reference_hash,
-                reference_duration=reference_duration,
+                reference_duration=live_window.reference_duration_seconds,
                 observed_sample=observed_sample,
                 evidence_start_sample=evidence_start,
-                observed_epoch=window_start_epoch + match.offset_seconds,
+                observed_epoch=live_window.observed_epoch(match.offset_seconds),
                 gap_samples=gap_samples,
                 match=match,
             )
@@ -509,7 +409,7 @@ class LiveMatcherWorker(Qt.QObject):
     ) -> dict[str, object]:
         observed_at = datetime.fromtimestamp(observed_epoch).astimezone()
         identifier = observed_at.strftime("%Y%m%dT%H%M%S_%f%z")
-        stem = f"candidate_{self.station_hz / 1_000_000:.1f}MHz_{identifier}"
+        stem = f"candidate_{hz_to_mhz(self.station_hz):.1f}MHz_{identifier}"
         evidence_path = (self.detections_dir / f"{stem}.wav").resolve()
         sidecar_path = evidence_path.with_suffix(".json")
         write_pcm16_wav(evidence_path, evidence, sample_rate=AUDIO_RATE)
@@ -519,12 +419,12 @@ class LiveMatcherWorker(Qt.QObject):
             "watchSessionManifestPath": str(self.session_manifest_path),
             "observedAt": observed_at.isoformat(timespec="milliseconds"),
             "stationFrequencyHz": self.station_hz,
-            "stationLabel": station_label(self.station_hz / 1_000_000),
+            "stationLabel": station_label(hz_to_mhz(self.station_hz)),
             "receiverUri": self.receiver_uri,
             "receiverSerial": self.receiver_serial,
             "receiverFirmware": self.receiver_firmware,
             "watchStartedAt": self.started_at.isoformat(),
-            "clockSource": "host-wall-clock-estimate-at-gnuradio-audio-callback",
+            "clockSource": CLOCK_SOURCE,
             "clockOffsetMs": None,
             "timeUncertaintyMs": None,
             "rfLevelAtWatchStartDbfs": (
@@ -554,10 +454,7 @@ class LiveMatcherWorker(Qt.QObject):
             },
             "sidecarPath": str(sidecar_path),
         }
-        self.detections_dir.mkdir(parents=True, exist_ok=True)
-        temporary = sidecar_path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(sidecar_path)
+        atomic_write_json(sidecar_path, payload, indent=2)
         return payload
 
 
@@ -578,14 +475,14 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         self.audio_enabled = audio_enabled
         self.volume_percent = 35
         self.gain = DEFAULT_GAIN
-        self.gain_mode = "slow_attack"
+        self.gain_mode = DEFAULT_GAIN_MODE
         self.scan_threshold_dbfs = scan_threshold_dbfs
         self.last_dbfs = -120.0
         self.rf_level_observed = False
         self.scan_active = False
         self.scan_direction = 0
         self.scan_steps = 0
-        self.scan_best_frequency_mhz = self.station_hz / 1_000_000
+        self.scan_best_frequency_mhz = hz_to_mhz(self.station_hz)
         self.scan_best_dbfs = -120.0
         self._scan_setting_frequency = False
         self._scan_previous_gain_mode = self.gain_mode
@@ -642,30 +539,16 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         self.meter_timer.start(120)
 
     def _build_radio(self) -> None:
-        self.source = iio.fmcomms2_source_fc32(self.uri, [True, True], 0x8000)
-        self.source.set_len_tag_key("")
-        self.source.set_frequency(self.station_hz)
-        self.source.set_samplerate(RF_RATE)
-        self.source.set_gain_mode(0, self.gain_mode)
-        self.source.set_gain(0, float(self.gain))
-        self.source.set_quadrature(True)
-        self.source.set_rfdc(True)
-        self.source.set_bbdc(True)
-        self.source.set_filter_params("Auto", "", 0, 0)
+        self.source = build_pluto_source(
+            uri=self.uri,
+            station_hz=self.station_hz,
+            gain=self.gain,
+            gain_mode=self.gain_mode,
+        )
 
     def _build_dsp(self) -> None:
-        taps = filter.firdes.low_pass(
-            1.0,
-            RF_RATE,
-            100_000,
-            25_000,
-            window.WIN_HAMMING,
-        )
-        self.channel_filter = filter.fir_filter_ccc(RF_DECIMATION, taps)
-        self.demodulator = analog.wfm_rcv(
-            quad_rate=QUAD_RATE,
-            audio_decimation=AUDIO_DECIMATION,
-        )
+        self.channel_filter = build_channel_filter()
+        self.demodulator = build_wfm_demodulator()
         # The Pluto RF clock and Mac audio clock are independent. Producing a
         # tiny surplus lets the blocking audio sink absorb their drift without
         # recurring AudioUnit underruns; the pitch change is imperceptible.
@@ -807,7 +690,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         stack.setSpacing(10)
 
         tuner, tuner_layout = self._card("01  STATION")
-        self.dial = Qt.QLabel(f"{self.station_hz / 1_000_000:.1f} MHz")
+        self.dial = Qt.QLabel(f"{hz_to_mhz(self.station_hz):.1f} MHz")
         self.dial.setObjectName("Dial")
         tuner_layout.addWidget(self.dial)
         station_label = Qt.QLabel("FM FREQUENCY")
@@ -817,7 +700,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         self.station_input.setDecimals(1)
         self.station_input.setRange(FM_MIN_MHZ, FM_MAX_MHZ)
         self.station_input.setSingleStep(0.2)
-        self.station_input.setValue(self.station_hz / 1_000_000)
+        self.station_input.setValue(hz_to_mhz(self.station_hz))
         self.station_input.setSuffix(" MHz")
         self.station_input.valueChanged.connect(self._tune_mhz)
         tuner_layout.addWidget(self.station_input)
@@ -1046,7 +929,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
     def _tune_mhz(self, mhz: float) -> None:
         if self.scan_active and not self._scan_setting_frequency:
             self._finish_scan("SCAN CANCELLED", found=False, tune_best=False)
-        self.station_hz = int(round(mhz * 1_000_000))
+        self.station_hz = mhz_to_hz(mhz)
         self.source.set_frequency(self.station_hz)
         self.rf_spectrum.set_frequency_range(self.station_hz, RF_RATE)
         self.waterfall.set_frequency_range(self.station_hz, RF_RATE)
@@ -1069,7 +952,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         self.scan_active = True
         self.scan_direction = direction
         self.scan_steps = 0
-        self.scan_best_frequency_mhz = self.station_hz / 1_000_000
+        self.scan_best_frequency_mhz = hz_to_mhz(self.station_hz)
         self.scan_best_dbfs = -120.0
         self._scan_previous_gain_mode = self.gain_mode
         self._scan_previous_muted = self.mute_button.isChecked()
@@ -1091,7 +974,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
     def _scan_next(self) -> None:
         if not self.scan_active:
             return
-        current_mhz = self.station_hz / 1_000_000
+        current_mhz = hz_to_mhz(self.station_hz)
         next_mhz = round(current_mhz + self.scan_direction * FM_STEP_MHZ, 1)
         if next_mhz > FM_MAX_MHZ:
             next_mhz = FM_MIN_MHZ
@@ -1107,7 +990,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         if not self.scan_active:
             return
         dbfs = self._current_dbfs()
-        frequency_mhz = self.station_hz / 1_000_000
+        frequency_mhz = hz_to_mhz(self.station_hz)
         self.scan_steps += 1
         if dbfs > self.scan_best_dbfs:
             self.scan_best_dbfs = dbfs
@@ -1177,7 +1060,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
 
     def _memory_pressed(self, slot: int) -> None:
         if self.store_memory_button.isChecked():
-            frequency_mhz = round(self.station_hz / 1_000_000, 1)
+            frequency_mhz = round(hz_to_mhz(self.station_hz), 1)
             self.memories[slot] = {
                 "label": station_label(frequency_mhz),
                 "frequency_mhz": frequency_mhz,
@@ -1388,10 +1271,10 @@ class PlutoFM(gr.top_block, Qt.QWidget):
         self._set_watch_ui("watching")
         self.watch_status.setStyleSheet(f"color: {COLORS['lime']};")
         self.watch_status.setText(
-            f"● LISTENING {self.station_hz / 1_000_000:.1f} MHz • live audio received"
+            f"● LISTENING {hz_to_mhz(self.station_hz):.1f} MHz • live audio received"
         )
         print(
-            f"watch_started={self.station_hz / 1_000_000:.1f}MHz "
+            f"watch_started={hz_to_mhz(self.station_hz):.1f}MHz "
             f"reference={self.watch_reference_hash}"
         )
 
@@ -1498,7 +1381,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             ),
             "stoppedAt": datetime.now().astimezone().isoformat(),
             "stationFrequencyHz": self.station_hz,
-            "stationLabel": station_label(self.station_hz / 1_000_000),
+            "stationLabel": station_label(hz_to_mhz(self.station_hz)),
             "receiverUri": self.uri,
             "receiverSerial": self.receiver_serial,
             "receiverFirmware": self.receiver_firmware,
@@ -1508,32 +1391,18 @@ class PlutoFM(gr.top_block, Qt.QWidget):
             "threshold": DEFAULT_THRESHOLD,
             "preliminaryCandidateCount": self.watch_candidate_count,
             "tapDroppedSamples": self.live_audio_tap.dropped_samples,
-            "captureHealth": (
-                "failed"
-                if self.watch_error
-                else "gap-observed"
-                if self.live_audio_tap.dropped_samples
-                else "no-tap-gap-observed"
+            "captureHealth": capture_health(
+                gap=bool(self.live_audio_tap.dropped_samples),
+                failed=bool(self.watch_error),
             ),
             "continuousRawCapturePreserved": False,
             "absenceInferencePermitted": False,
             "software": self.watch_software_hashes,
-            "timeBasis": {
-                "source": "host wall clock sampled at GNU Radio audio callback",
-                "uncertaintyMs": None,
-                "synchronizationOffsetMs": None,
-            },
-            "limitations": [
-                "No receiver-synchronized clock offset or uncertainty was measured.",
-                "RF, device, and upstream SDR drop continuity are not independently instrumented.",
-                "Only bounded candidate evidence is retained; this session cannot prove non-airing.",
-            ],
+            "timeBasis": dict(TIME_BASIS),
+            "limitations": list(SESSION_LIMITATIONS),
         }
         try:
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = manifest_path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(manifest_path)
+            atomic_write_json(manifest_path, payload, indent=2)
         except OSError as error:
             message = f"The listening session log could not be saved: {error}"
             self.watch_status.setStyleSheet(f"color: {COLORS['pink']};")
@@ -1559,7 +1428,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
     def _new_recording_path(self) -> Path:
         captured_at = datetime.now().astimezone()
         timestamp = captured_at.strftime("%Y%m%dT%H%M%S_%f%z")
-        frequency_mhz = self.station_hz / 1_000_000
+        frequency_mhz = hz_to_mhz(self.station_hz)
         return self.recordings_dir / f"PlutoFM_{frequency_mhz:.1f}MHz_{timestamp}.wav"
 
     def _set_recording_ui(self, recording: bool) -> None:
@@ -1713,7 +1582,7 @@ class PlutoFM(gr.top_block, Qt.QWidget):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Receive-only PlutoSDR broadcast FM radio")
-    parser.add_argument("--station", type=float, default=DEFAULT_STATION / 1_000_000, help="FM station in MHz")
+    parser.add_argument("--station", type=float, default=hz_to_mhz(DEFAULT_STATION), help="FM station in MHz")
     parser.add_argument("--uri", help="IIO context URI; default is automatic Pluto discovery")
     parser.add_argument(
         "--scan-threshold",
@@ -1742,7 +1611,7 @@ def main() -> int:
     app.setStyle("Fusion")
 
     try:
-        uri = args.uri or iio.get_pluto_uri()
+        uri = resolve_pluto_uri(args.uri)
     except RuntimeError as error:
         message = (
             "No ADALM-Pluto was found. Reconnect its USB cable, wait for the "
@@ -1754,7 +1623,7 @@ def main() -> int:
 
     try:
         radio = PlutoFM(
-            int(round(args.station * 1_000_000)),
+            mhz_to_hz(args.station),
             uri=uri,
             audio_enabled=not args.no_audio,
             scan_threshold_dbfs=args.scan_threshold,
