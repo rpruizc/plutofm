@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -93,8 +94,13 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
     except BaseException:
         try:
             os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        except OSError as cleanup_error:
+            # Never let cleanup replace the original write failure.
+            if not isinstance(cleanup_error, FileNotFoundError):
+                print(
+                    f"receiver_core: incomplete {temporary} could not be removed: {cleanup_error}",
+                    file=sys.stderr,
+                )
         raise
 
 
@@ -261,7 +267,22 @@ class StopController:
         return True
 
     def _enqueue_end_marker(self) -> None:
-        self._audio_queue.put(END_OF_AUDIO)
+        try:
+            self._audio_queue.put(END_OF_AUDIO)
+        except BaseException as error:
+            # Without the sentinel the matcher can only time out, so the
+            # session must not be reported as a clean stop.
+            with self._lock:
+                if self.fatal_error is None:
+                    self.fatal_error = (
+                        "tail-marker-failed",
+                        "Receiver tail audio boundary could not be marked.",
+                    )
+            print(
+                f"receiver_core: tail marker could not be enqueued: {error}",
+                file=sys.stderr,
+            )
+            return
         self._end_enqueued.set()
 
 
@@ -292,6 +313,18 @@ class CommandReader:
         )
 
     def _run(self) -> None:
+        try:
+            self._read_one_command()
+        except BaseException as error:
+            # A dead reader thread would otherwise leave the session with no
+            # stop owner and no recorded reason.
+            print(f"receiver_core: command reader failed: {error}", file=sys.stderr)
+            self._fail(
+                "command-channel-read-failed",
+                "Receiver command channel could not be read.",
+            )
+
+    def _read_one_command(self) -> None:
         try:
             line = self._stream.readline(self.MAX_LINE_BYTES + 1)
         except (OSError, ValueError):
