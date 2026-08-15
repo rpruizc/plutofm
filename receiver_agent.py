@@ -21,6 +21,15 @@ import scipy
 from gnuradio import gr
 
 from acoustic_matcher import ALGORITHM_VERSION, DEFAULT_THRESHOLD, sha256_file
+from radio_common import (
+    SESSION_LIMITATIONS,
+    TIME_BASIS,
+    WATCH_AUDIO_TIMEOUT_SECONDS,
+    WATCH_QUEUE_CHUNKS,
+    capture_health as describe_capture_health,
+    iio_info_executable,
+    parse_iio_identity,
+)
 from receiver_core import (
     FM_MAX_HZ,
     FM_MIN_HZ,
@@ -115,6 +124,7 @@ def software_hashes() -> dict[str, str]:
     return {
         "receiverAgentSha256": sha256_file(Path(__file__).resolve()),
         "receiverCoreSha256": sha256_file(root / "receiver_core.py"),
+        "radioCommonSha256": sha256_file(root / "radio_common.py"),
         "matcherSha256": sha256_file(root / "acoustic_matcher.py"),
         "pythonVersion": platform.python_version(),
         "gnuRadioVersion": gr.version(),
@@ -139,13 +149,9 @@ def receiver_metadata(uri: str | None) -> dict[str, object]:
     }
     if not uri:
         return metadata
-    bundled_iio_info = Path(sys.executable).resolve().with_name("iio_info")
-    iio_info_executable = (
-        str(bundled_iio_info) if bundled_iio_info.is_file() else "iio_info"
-    )
     try:
         completed = subprocess.run(
-            [iio_info_executable, "-u", uri],
+            [iio_info_executable(), "-u", uri],
             check=True,
             capture_output=True,
             text=True,
@@ -153,14 +159,9 @@ def receiver_metadata(uri: str | None) -> dict[str, object]:
         )
     except (FileNotFoundError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return metadata
-    for line in completed.stdout.splitlines():
-        key, separator, value = line.strip().partition(":")
-        if not separator:
-            continue
-        if key == "hw_serial":
-            metadata["serial"] = value.strip() or None
-        elif key == "fw_version":
-            metadata["firmwareVersion"] = value.strip() or None
+    serial, firmware = parse_iio_identity(completed.stdout)
+    metadata["serial"] = serial
+    metadata["firmwareVersion"] = firmware
     return metadata
 
 
@@ -203,14 +204,10 @@ def write_manifest(
     )
     candidate_count = summary.candidate_count if summary is not None else matcher.candidate_count
     first_audio_at = summary.first_audio_at if summary is not None else matcher.first_audio_at
-    capture_health = (
-        "failed"
-        if state == "failed"
-        else "not-started"
-        if first_audio_at is None
-        else "gap-observed"
-        if tap_dropped_samples or discontinuity_samples
-        else "no-tap-gap-observed"
+    capture_health = describe_capture_health(
+        gap=bool(tap_dropped_samples or discontinuity_samples),
+        failed=state == "failed",
+        started=first_audio_at is not None,
     )
     payload: dict[str, object] = {
         "v": 1,
@@ -235,16 +232,8 @@ def write_manifest(
         "absenceInferencePermitted": False,
         "software": software,
         "receiver": receiver,
-        "timeBasis": {
-            "source": "host wall clock sampled at GNU Radio audio callback",
-            "uncertaintyMs": None,
-            "synchronizationOffsetMs": None,
-        },
-        "limitations": [
-            "No receiver-synchronized clock offset or uncertainty was measured.",
-            "RF, device, and upstream SDR continuity are not independently instrumented.",
-            "Only bounded candidate evidence is retained; this session cannot prove non-airing.",
-        ],
+        "timeBasis": dict(TIME_BASIS),
+        "limitations": list(SESSION_LIMITATIONS),
     }
     atomic_write_json(manifest_path, payload)
     return manifest_file, sha256_file(manifest_path)
@@ -257,7 +246,7 @@ def run_agent(
     command_stream: TextIO | None,
     graph_factory: GraphFactory = default_graph_factory,
     install_signal_handlers: bool = False,
-    audio_timeout_seconds: float = 3.0,
+    audio_timeout_seconds: float = WATCH_AUDIO_TIMEOUT_SECONDS,
 ) -> int:
     """Run one receiver session; injectable streams/graph keep tests hardware-free."""
 
@@ -280,7 +269,7 @@ def run_agent(
         )
         return 1
 
-    audio_queue: queue.Queue = queue.Queue(maxsize=128)
+    audio_queue: queue.Queue = queue.Queue(maxsize=WATCH_QUEUE_CHUNKS)
     tap = LiveAudioTap(audio_queue)
     tap.reset()
     controller = StopController(tap=tap, audio_queue=audio_queue)
@@ -388,13 +377,12 @@ def run_agent(
                 "workerQueueDiscontinuitySamples": (
                     summary.worker_queue_discontinuity_samples
                 ),
-                "captureHealth": (
-                    "not-started"
-                    if summary.first_audio_at is None
-                    else "gap-observed"
-                    if summary.tap_dropped_samples
-                    or summary.worker_queue_discontinuity_samples
-                    else "no-tap-gap-observed"
+                "captureHealth": describe_capture_health(
+                    gap=bool(
+                        summary.tap_dropped_samples
+                        or summary.worker_queue_discontinuity_samples
+                    ),
+                    started=summary.first_audio_at is not None,
                 ),
                 "manifestFile": manifest_file,
                 "manifestSha256": manifest_hash,

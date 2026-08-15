@@ -20,36 +20,35 @@ from pathlib import Path
 from typing import Callable, TextIO
 
 import numpy as np
-from gnuradio import analog, filter as gr_filter, gr, iio
-from gnuradio.fft import window
-from scipy import signal as scipy_signal
+from gnuradio import gr
 
 from acoustic_matcher import (
     ALGORITHM_VERSION,
     DEFAULT_THRESHOLD,
-    MATCH_RATE,
     MatcherError,
     decode_audio,
-    find_matches,
     sha256_file,
     validate_reference,
     write_pcm16_wav,
 )
+from radio_common import (
+    AUDIO_RATE,
+    CLOCK_SOURCE,
+    DEDUPE_WINDOW_FRACTION,
+    DEFAULT_GAIN,
+    FM_MAX_HZ,
+    FM_MIN_HZ,
+    WATCH_AUDIO_TIMEOUT_SECONDS,
+    WATCH_CHUNK_SECONDS,
+    BoundedAudioTap,
+    SlidingMatchWindow,
+    build_channel_filter,
+    build_pluto_source,
+    build_wfm_demodulator,
+    resolve_pluto_uri,
+)
+from radio_common import atomic_write_json as _write_json
 
-
-RF_RATE = 1_200_000
-RF_DECIMATION = 5
-QUAD_RATE = RF_RATE // RF_DECIMATION
-AUDIO_DECIMATION = 5
-AUDIO_RATE = QUAD_RATE // AUDIO_DECIMATION
-DEFAULT_STATION_HZ = 106_900_000
-DEFAULT_GAIN = 40
-FM_MIN_HZ = 87_500_000
-FM_MAX_HZ = 107_900_000
-WATCH_CHUNK_SECONDS = 5.0
-WATCH_QUEUE_CHUNKS = 128
-WATCH_EVIDENCE_PADDING_SECONDS = 2.0
-WATCH_AUDIO_TIMEOUT_SECONDS = 3.0
 
 PROTOCOL_VERSION = 1
 PROTOCOL_NAME = "rp-receiver-v1"
@@ -79,23 +78,7 @@ def utc_iso(epoch: float | None = None) -> str:
 def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
     """Write private JSON durably enough for a local process handoff."""
 
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as destination:
-            json.dump(payload, destination, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            destination.write("\n")
-            destination.flush()
-            os.fsync(destination.fileno())
-        os.replace(temporary, path)
-        os.chmod(path, 0o600)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+    _write_json(path, payload, private=True)
 
 
 class EventEmitter:
@@ -140,69 +123,11 @@ class EventEmitter:
             return self._sequence
 
 
-class LiveAudioTap(gr.sync_block):
-    """A bounded sink that never blocks GNU Radio's scheduler thread."""
+class LiveAudioTap(BoundedAudioTap):
+    """The headless receiver's bounded demodulated-audio sink."""
 
     def __init__(self, output_queue: queue.Queue[AudioQueueItem]) -> None:
-        gr.sync_block.__init__(
-            self,
-            name="RadioProof live matcher tap",
-            in_sig=[np.float32],
-            out_sig=[],
-        )
-        self.output_queue = output_queue
-        self.active = False
-        self.dropped_samples = 0
-        self._reported_dropped_samples = 0
-        self._lock = threading.Lock()
-
-    def set_active(self, active: bool) -> None:
-        with self._lock:
-            self.active = active
-
-    def deactivate(self) -> None:
-        """Return only after every in-flight audio enqueue has finished."""
-
-        with self._lock:
-            self.active = False
-
-    def reset(self) -> None:
-        with self._lock:
-            self.active = False
-            self.dropped_samples = 0
-            self._reported_dropped_samples = 0
-        while True:
-            try:
-                self.output_queue.get_nowait()
-            except queue.Empty:
-                return
-
-    def work(self, input_items: list[np.ndarray], output_items: list[np.ndarray]) -> int:
-        del output_items
-        samples = input_items[0]
-        with self._lock:
-            if not self.active:
-                return len(samples)
-            try:
-                self.output_queue.put_nowait(
-                    (
-                        int(self.nitems_read(0)),
-                        time.time() - len(samples) / AUDIO_RATE,
-                        samples.copy(),
-                    )
-                )
-            except queue.Full:
-                self.dropped_samples += len(samples)
-        return len(samples)
-
-    def take_unreported_dropped_samples(self) -> tuple[int, int]:
-        """Return total/new drops and atomically advance the reporting watermark."""
-
-        with self._lock:
-            total = self.dropped_samples
-            newly_reported = total - self._reported_dropped_samples
-            self._reported_dropped_samples = total
-            return total, newly_reported
+        super().__init__(output_queue, name="RadioProof live matcher tap")
 
 
 class StopController:
@@ -412,22 +337,9 @@ class LiveMatcher:
         )
 
     def run(self, reference: ReferenceInfo) -> MatchSummary:
-        live_window = np.empty(0, dtype=np.float32)
-        window_start_sample = 0
-        window_start_epoch = 0.0
-        expected_input_sample: int | None = None
+        window = SlidingMatchWindow(reference_duration_seconds=reference.duration_seconds)
         first_input_sample: int | None = None
         last_detection_sample = -10**18
-        new_since_scan = 0
-        minimum_scan_samples = round(WATCH_CHUNK_SECONDS * AUDIO_RATE)
-        maximum_window_samples = round(
-            (
-                reference.duration_seconds
-                + 2 * WATCH_EVIDENCE_PADDING_SECONDS
-                + WATCH_CHUNK_SECONDS
-            )
-            * AUDIO_RATE
-        )
         last_audio_monotonic = time.monotonic()
         last_heartbeat_monotonic = time.monotonic()
         latest_best_score = 0.0
@@ -485,9 +397,9 @@ class LiveMatcher:
                     },
                 )
 
-            if expected_input_sample is not None and first_sample != expected_input_sample:
-                missing_samples = max(0, first_sample - expected_input_sample)
-                self.worker_queue_discontinuity_samples += missing_samples
+            appended = window.append(first_sample, first_sample_epoch, samples)
+            if appended.discontinuity:
+                self.worker_queue_discontinuity_samples += appended.missing_samples
                 self.emit(
                     "degraded",
                     {
@@ -497,49 +409,28 @@ class LiveMatcher:
                         "workerQueueDiscontinuitySamples": self.worker_queue_discontinuity_samples,
                     },
                 )
-                live_window = np.empty(0, dtype=np.float32)
-                window_start_sample = first_sample
-                window_start_epoch = first_sample_epoch
-                new_since_scan = 0
-
-            if live_window.size == 0:
-                window_start_sample = first_sample
-                window_start_epoch = first_sample_epoch
-            live_window = np.concatenate((live_window, samples))
-            expected_input_sample = first_sample + len(samples)
             if first_input_sample is not None:
                 self.listened_seconds = max(
                     0.0,
-                    (expected_input_sample - first_input_sample) / AUDIO_RATE,
+                    (window.expected_next_sample - first_input_sample) / AUDIO_RATE,
                 )
-            new_since_scan += len(samples)
 
-            if live_window.size > maximum_window_samples:
-                trim = live_window.size - maximum_window_samples
-                live_window = live_window[trim:]
-                window_start_sample += trim
-                window_start_epoch += trim / AUDIO_RATE
-
-            if new_since_scan < minimum_scan_samples:
+            if not window.scan_ready:
                 if time.monotonic() - last_heartbeat_monotonic >= self.heartbeat_interval_seconds:
                     self._emit_heartbeat(latest_best_score)
                     last_heartbeat_monotonic = time.monotonic()
                 continue
-            new_since_scan = 0
+            window.mark_scanned()
             last_detection_sample, latest_best_score = self._scan_window(
-                live_window=live_window,
-                window_start_sample=window_start_sample,
-                window_start_epoch=window_start_epoch,
+                window=window,
                 reference=reference,
                 last_detection_sample=last_detection_sample,
             )
             last_heartbeat_monotonic = time.monotonic()
 
-        if announced_listening and new_since_scan:
-            _last_detection_sample, _latest_best_score = self._scan_window(
-                live_window=live_window,
-                window_start_sample=window_start_sample,
-                window_start_epoch=window_start_epoch,
+        if announced_listening and window.scan_pending:
+            self._scan_window(
+                window=window,
                 reference=reference,
                 last_detection_sample=last_detection_sample,
             )
@@ -571,24 +462,12 @@ class LiveMatcher:
     def _scan_window(
         self,
         *,
-        live_window: np.ndarray,
-        window_start_sample: int,
-        window_start_epoch: float,
+        window: SlidingMatchWindow,
         reference: ReferenceInfo,
         last_detection_sample: int,
     ) -> tuple[int, float]:
         try:
-            downsampled = scipy_signal.resample_poly(
-                live_window,
-                MATCH_RATE,
-                AUDIO_RATE,
-            ).astype(np.float32)
-            matches = find_matches(
-                downsampled,
-                reference.audio,
-                threshold=self.threshold,
-                max_matches=4,
-            )
+            matches = window.find_matches(reference.audio, threshold=self.threshold)
         except (MatcherError, ValueError) as error:
             raise ReceiverError("matcher-failed", "Live audio could not be matched safely.") from error
 
@@ -596,31 +475,16 @@ class LiveMatcher:
         self._emit_heartbeat(best_score)
 
         for match in matches:
-            observed_sample = window_start_sample + round(match.offset_seconds * AUDIO_RATE)
-            dedupe_samples = round(reference.duration_seconds * 0.8 * AUDIO_RATE)
-            if observed_sample - last_detection_sample < dedupe_samples:
+            observed_sample = window.observed_sample(match.offset_seconds)
+            if observed_sample - last_detection_sample < window.dedupe_samples:
                 continue
-            evidence_start = max(
-                window_start_sample,
-                observed_sample - round(WATCH_EVIDENCE_PADDING_SECONDS * AUDIO_RATE),
-            )
-            evidence_end = min(
-                window_start_sample + live_window.size,
-                observed_sample
-                + round(
-                    (reference.duration_seconds + WATCH_EVIDENCE_PADDING_SECONDS)
-                    * AUDIO_RATE
-                ),
-            )
-            evidence = live_window[
-                evidence_start - window_start_sample : evidence_end - window_start_sample
-            ].copy()
+            evidence, evidence_start = window.evidence_for(observed_sample)
             payload = self._save_candidate(
                 evidence=evidence,
                 reference=reference,
                 observed_sample=observed_sample,
                 evidence_start_sample=evidence_start,
-                observed_epoch=window_start_epoch + match.offset_seconds,
+                observed_epoch=window.observed_epoch(match.offset_seconds),
                 match=match,
             )
             last_detection_sample = observed_sample
@@ -706,8 +570,10 @@ class LiveMatcher:
             ),
             "captureHealth": capture_health,
             "dedupeKey": dedupe_key,
-            "dedupeWindowSeconds": round(reference.duration_seconds * 0.8, 6),
-            "clockSource": "host-wall-clock-estimate-at-gnuradio-audio-callback",
+            "dedupeWindowSeconds": round(
+                reference.duration_seconds * DEDUPE_WINDOW_FRACTION, 6
+            ),
+            "clockSource": CLOCK_SOURCE,
             "clockOffsetMs": None,
             "timeUncertaintyMs": None,
             "software": self.software_hashes,
@@ -754,31 +620,15 @@ class PlutoReceiverGraph(gr.top_block):
         receiver_uri = resolve_receiver_uri(uri)
         self.receiver_uri = receiver_uri
 
-        # `fmcomms2_source_fc32` is the RX source.  This graph intentionally has
-        # no fmcomms2 sink, transmit API, Qt sink, or host audio sink.
-        self.source = iio.fmcomms2_source_fc32(receiver_uri, [True, True], 0x8000)
-        self.source.set_len_tag_key("")
-        self.source.set_frequency(station_hz)
-        self.source.set_samplerate(RF_RATE)
-        self.source.set_gain_mode(0, "slow_attack")
-        self.source.set_gain(0, float(gain))
-        self.source.set_quadrature(True)
-        self.source.set_rfdc(True)
-        self.source.set_bbdc(True)
-        self.source.set_filter_params("Auto", "", 0, 0)
-
-        taps = gr_filter.firdes.low_pass(
-            1.0,
-            RF_RATE,
-            100_000,
-            25_000,
-            window.WIN_HAMMING,
+        # `build_pluto_source` builds the RX source.  This graph intentionally
+        # has no fmcomms2 sink, transmit API, Qt sink, or host audio sink.
+        self.source = build_pluto_source(
+            uri=receiver_uri,
+            station_hz=station_hz,
+            gain=gain,
         )
-        self.channel_filter = gr_filter.fir_filter_ccc(RF_DECIMATION, taps)
-        self.demodulator = analog.wfm_rcv(
-            quad_rate=QUAD_RATE,
-            audio_decimation=AUDIO_DECIMATION,
-        )
+        self.channel_filter = build_channel_filter()
+        self.demodulator = build_wfm_demodulator()
         self.connect(self.source, self.channel_filter)
         self.connect(self.channel_filter, self.demodulator)
         self.connect(self.demodulator, tap)
@@ -787,7 +637,7 @@ class PlutoReceiverGraph(gr.top_block):
 def resolve_receiver_uri(uri: str | None = None) -> str:
     """Resolve one receive-only Pluto URI without exposing it to the web client."""
 
-    receiver_uri = uri or iio.get_pluto_uri()
+    receiver_uri = resolve_pluto_uri(uri)
     if not receiver_uri:
         raise ReceiverError("receiver-unavailable", "No ADALM-Pluto receiver was discovered.")
     return receiver_uri
